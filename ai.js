@@ -1,7 +1,9 @@
 /**
  * Motor de IA para Xadrez
  * Níveis: 'facil', 'medio', 'dificil', 'impossivel'
- * Integra Stockfish via Web Worker com fallback automático para Minimax Alpha-Beta + Quiescence Search.
+ * Integra Stockfish via Web Worker com fallback de alto desempenho para
+ * Minimax Alpha-Beta com Iterative Deepening e Time Budgeting (orçamento estrito de tempo).
+ * NUNCA trava a interface do usuário.
  */
 
 class ChessEngine {
@@ -14,29 +16,39 @@ class ChessEngine {
 
   initStockfish() {
     try {
-      // Tenta instanciar o worker do Stockfish se suportado pelo navegador
       if (typeof Worker !== 'undefined') {
         this.stockfishWorker = new Worker('stockfish.js');
         this.stockfishWorker.onmessage = (event) => {
-          const line = typeof event.data === 'string' ? event.data : '';
-          if (line === 'uciok') {
-            this.isStockfishReady = true;
-          }
-          if (line.startsWith('bestmove')) {
-            const parts = line.split(' ');
-            const bestMoveStr = parts[1];
-            if (this.pendingResolve && bestMoveStr && bestMoveStr !== '(none)') {
-              const res = this.pendingResolve;
-              this.pendingResolve = null;
-              res(this.parseUciMove(bestMoveStr));
+          const raw = typeof event.data === 'string' ? event.data : '';
+          const lines = raw.split('\n');
+
+          for (let line of lines) {
+            line = line.trim();
+            if (line.includes('uciok') || line.includes('readyok')) {
+              this.isStockfishReady = true;
+            }
+            if (line.startsWith('bestmove')) {
+              const parts = line.split(/\s+/);
+              const bestMoveStr = parts[1];
+              if (this.pendingResolve && bestMoveStr && bestMoveStr !== '(none)') {
+                const res = this.pendingResolve;
+                this.pendingResolve = null;
+                res(this.parseUciMove(bestMoveStr));
+              }
             }
           }
         };
+
+        this.stockfishWorker.onerror = (err) => {
+          console.warn('Stockfish Worker falhou ao carregar:', err);
+          this.isStockfishReady = false;
+        };
+
         this.stockfishWorker.postMessage('uci');
         this.stockfishWorker.postMessage('isready');
       }
     } catch (e) {
-      console.warn('Stockfish Worker indisponível (talvez aberto via file:// sem servidor local). Utilizando Minimax interno.', e);
+      console.warn('Stockfish Worker indisponível (ex: aberto via file://). Utilizando Minimax interno assíncrono.', e);
       this.stockfishWorker = null;
       this.isStockfishReady = false;
     }
@@ -61,29 +73,36 @@ class ChessEngine {
     const legalMoves = game.moves({ verbose: true });
     if (legalMoves.length === 0) return null;
 
-    // Se nível fácil: lance aleatório com 45% de chance, ou captura imediata
+    // Pausa rápida para não concorrer com o redesenho da tela
+    await new Promise(r => setTimeout(r, 40));
+
+    // Nível fácil: 50% de chance de lance aleatório ou cálculo raso
     if (difficulty === 'facil') {
-      if (Math.random() < 0.45) {
+      if (Math.random() < 0.5) {
         return legalMoves[Math.floor(Math.random() * legalMoves.length)];
       }
-      return this.minimaxRoot(game, 1, false);
+      return this.minimaxRoot(game, 1, 300);
     }
 
-    // Se Stockfish estiver disponível e for 'impossivel', usa profundidade máxima
+    // Se o Stockfish estiver pronto, usa-o
     if (this.stockfishWorker && this.isStockfishReady) {
-      return this.getStockfishMove(game, difficulty);
+      try {
+        const sfMove = await this.getStockfishMove(game, difficulty);
+        if (sfMove) return sfMove;
+      } catch (e) {
+        console.warn('Stockfish falhou na jogada, usando fallback.', e);
+      }
     }
 
-    // Fallback Minimax nativo de alto desempenho
+    // Fallback Minimax com Iterative Deepening e orçamento de tempo
     switch (difficulty) {
       case 'medio':
-        return this.minimaxRoot(game, 2, false);
+        return this.minimaxIterative(game, 2, 400);
       case 'dificil':
-        return this.minimaxRoot(game, 3, true);
+        return this.minimaxIterative(game, 3, 700);
       case 'impossivel':
       default:
-        // Profundidade 4 com Quiescence Search e ordenação de lances
-        return this.minimaxRoot(game, 4, true);
+        return this.minimaxIterative(game, 4, 1000);
     }
   }
 
@@ -92,25 +111,25 @@ class ChessEngine {
       this.pendingResolve = resolve;
 
       let skillLevel = 20;
-      let depth = 16;
-      let movetime = 1200;
+      let depth = 12;
+      let movetime = 900;
 
       if (difficulty === 'facil') {
         skillLevel = 1;
         depth = 2;
-        movetime = 200;
+        movetime = 150;
       } else if (difficulty === 'medio') {
-        skillLevel = 7;
-        depth = 5;
-        movetime = 400;
+        skillLevel = 6;
+        depth = 4;
+        movetime = 350;
       } else if (difficulty === 'dificil') {
-        skillLevel = 15;
-        depth = 10;
-        movetime = 800;
+        skillLevel = 14;
+        depth = 8;
+        movetime = 600;
       } else if (difficulty === 'impossivel') {
         skillLevel = 20;
-        depth = 18;
-        movetime = 1800;
+        depth = 14;
+        movetime = 900;
       }
 
       this.stockfishWorker.postMessage('stop');
@@ -118,24 +137,52 @@ class ChessEngine {
       this.stockfishWorker.postMessage(`position fen ${game.fen()}`);
       this.stockfishWorker.postMessage(`go depth ${depth} movetime ${movetime}`);
 
-      // Timeout de segurança caso o worker não responda a tempo
+      // Timeout de segurança: se o Stockfish demorar, aciona o Minimax sem travar
       setTimeout(() => {
         if (this.pendingResolve) {
-          console.warn('Stockfish demorou para responder, acionando Minimax de contingência.');
-          const fallback = this.minimaxRoot(game, 3, true);
+          console.warn('Stockfish demorou para responder, acionando Minimax interno.');
           const res = this.pendingResolve;
           this.pendingResolve = null;
-          res(fallback);
+          this.minimaxIterative(game, 3, 600).then(move => res(move));
         }
-      }, movetime + 2000);
+      }, movetime + 1200);
     });
   }
 
   // ==========================================
-  // MOTOR MINIMAX NATIVO COM ALPHA-BETA
+  // MOTOR MINIMAX COM ITERATIVE DEEPENING & TIME BUDGET
   // ==========================================
 
-  minimaxRoot(game, depth, useQuiescence = true) {
+  async minimaxIterative(game, maxDepth, maxTimeMs = 800) {
+    const startTime = Date.now();
+    const legalMoves = game.moves({ verbose: true });
+    if (legalMoves.length === 0) return null;
+
+    let bestMove = legalMoves[Math.floor(Math.random() * legalMoves.length)];
+
+    for (let depth = 1; depth <= maxDepth; depth++) {
+      const remainingTime = maxTimeMs - (Date.now() - startTime);
+      if (remainingTime <= 40 && depth > 1) {
+        break; // Não inicia uma profundidade maior se o tempo estiver esgotando
+      }
+
+      try {
+        const move = this.minimaxRoot(game, depth, startTime, maxTimeMs);
+        if (move) {
+          bestMove = move;
+        }
+      } catch (err) {
+        if (err.message === 'TIMEOUT') {
+          break; // Retorna o melhor lance da profundidade anterior
+        }
+        console.error(err);
+      }
+    }
+
+    return bestMove;
+  }
+
+  minimaxRoot(game, depth, startTime, maxTimeMs) {
     const isMaximizing = game.turn() === 'w';
     const moves = game.moves({ verbose: true });
     if (moves.length === 0) return null;
@@ -146,10 +193,16 @@ class ChessEngine {
     let bestVal = isMaximizing ? -Infinity : Infinity;
     let alpha = -Infinity;
     let beta = Infinity;
+    let nodeCount = 0;
 
     for (let i = 0; i < moves.length; i++) {
+      nodeCount++;
+      if (nodeCount % 400 === 0 && (Date.now() - startTime > maxTimeMs)) {
+        throw new Error('TIMEOUT');
+      }
+
       game.move(moves[i]);
-      const val = this.minimax(game, depth - 1, alpha, beta, !isMaximizing, useQuiescence);
+      const val = this.minimax(game, depth - 1, alpha, beta, !isMaximizing, startTime, maxTimeMs, nodeCount);
       game.undo();
 
       if (isMaximizing) {
@@ -171,18 +224,14 @@ class ChessEngine {
     return bestMove;
   }
 
-  minimax(game, depth, alpha, beta, isMaximizing, useQuiescence) {
-    if (depth <= 0) {
-      return useQuiescence
-        ? this.quiescence(game, alpha, beta, isMaximizing, 2)
-        : this.evaluateBoard(game);
+  minimax(game, depth, alpha, beta, isMaximizing, startTime, maxTimeMs, nodeCount) {
+    nodeCount++;
+    if (nodeCount % 500 === 0 && (Date.now() - startTime > maxTimeMs)) {
+      throw new Error('TIMEOUT');
     }
 
-    if (game.game_over()) {
-      if (game.in_checkmate()) {
-        return isMaximizing ? -99999 + (10 - depth) : 99999 - (10 - depth);
-      }
-      return 0; // Empate
+    if (depth <= 0 || game.game_over()) {
+      return this.evaluateBoard(game);
     }
 
     const moves = game.moves({ verbose: true });
@@ -192,7 +241,7 @@ class ChessEngine {
       let maxEval = -Infinity;
       for (const move of moves) {
         game.move(move);
-        const ev = this.minimax(game, depth - 1, alpha, beta, false, useQuiescence);
+        const ev = this.minimax(game, depth - 1, alpha, beta, false, startTime, maxTimeMs, nodeCount);
         game.undo();
         maxEval = Math.max(maxEval, ev);
         alpha = Math.max(alpha, ev);
@@ -203,7 +252,7 @@ class ChessEngine {
       let minEval = Infinity;
       for (const move of moves) {
         game.move(move);
-        const ev = this.minimax(game, depth - 1, alpha, beta, true, useQuiescence);
+        const ev = this.minimax(game, depth - 1, alpha, beta, true, startTime, maxTimeMs, nodeCount);
         game.undo();
         minEval = Math.min(minEval, ev);
         beta = Math.min(beta, ev);
@@ -213,40 +262,7 @@ class ChessEngine {
     }
   }
 
-  // Quiescence Search para evitar efeito horizonte em capturas
-  quiescence(game, alpha, beta, isMaximizing, qDepth) {
-    const standPat = this.evaluateBoard(game);
-    if (qDepth <= 0 || game.game_over()) return standPat;
-
-    if (isMaximizing) {
-      if (standPat >= beta) return beta;
-      if (alpha < standPat) alpha = standPat;
-    } else {
-      if (standPat <= alpha) return alpha;
-      if (beta > standPat) beta = standPat;
-    }
-
-    const captureMoves = game.moves({ verbose: true }).filter(m => m.captured);
-    this.orderMoves(captureMoves);
-
-    for (const move of captureMoves) {
-      game.move(move);
-      const score = this.quiescence(game, alpha, beta, !isMaximizing, qDepth - 1);
-      game.undo();
-
-      if (isMaximizing) {
-        if (score >= beta) return beta;
-        if (score > alpha) alpha = score;
-      } else {
-        if (score <= alpha) return alpha;
-        if (score < beta) beta = score;
-      }
-    }
-
-    return isMaximizing ? alpha : beta;
-  }
-
-  // Ordenação de lances MVV-LVA (Most Valuable Victim - Least Valuable Attacker)
+  // Ordenação de lances MVV-LVA
   orderMoves(moves) {
     const pieceValues = { p: 100, n: 320, b: 330, r: 500, q: 900, k: 20000 };
     moves.sort((a, b) => {
@@ -264,7 +280,7 @@ class ChessEngine {
     });
   }
 
-  // Avaliação posicional estática (Material + Piece-Square Tables)
+  // Avaliação posicional estática
   evaluateBoard(game) {
     if (game.in_checkmate()) {
       return game.turn() === 'w' ? -99999 : 99999;

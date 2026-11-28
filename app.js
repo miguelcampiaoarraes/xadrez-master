@@ -458,7 +458,9 @@ function executeMove(moveObj) {
   // Se o jogo continuar e for a vez do bot
   if (!game.game_over()) {
     if (gameMode === 'bot' && game.turn() !== userColor) {
-      triggerAiMove();
+      setTimeout(() => {
+        triggerAiMove();
+      }, 100);
     }
   }
 }
@@ -471,6 +473,9 @@ async function triggerAiMove() {
   isAiThinking = true;
   gameStatusBadge.textContent = 'Computador pensando...';
   gameStatusBadge.className = 'game-status-badge in-game';
+
+  // Garante que o navegador redesenhe o lance do usuário antes do cálculo
+  await new Promise(r => setTimeout(r, 80));
 
   try {
     const bestMove = await engine.getBestMove(game, botDifficulty);
