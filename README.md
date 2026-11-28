@@ -2,6 +2,10 @@
 
 Aplicativo web de xadrez com suporte a partidas locais para 2 jogadores e partidas contra computador com 4 níveis de inteligência artificial.
 
+🌐 **Jogue online**: [https://miguelcampiaoarraes.github.io/xadrez-master/](https://miguelcampiaoarraes.github.io/xadrez-master/)
+
+---
+
 ## Recursos
 
 - **Modo Local**: Partidas no mesmo dispositivo (Pass & Play) com opção de rotação do tabuleiro.
@@ -16,6 +20,8 @@ Aplicativo web de xadrez com suporte a partidas locais para 2 jogadores e partid
 - **Temas de Tabuleiro**: Verde torneio, madeira clássica, azul oceano e grafite escuro.
 - **Ferramentas**: Histórico de jogadas, botão de dica, desfazer jogada e exportação PGN.
 
-## Como Executar
+---
+
+## Como Executar Localmente
 
 Abra o arquivo `index.html` em qualquer navegador moderno ou execute `iniciar_jogo.bat` no Windows. Não requer conexão com a internet ou instalação de dependências adicionais.
